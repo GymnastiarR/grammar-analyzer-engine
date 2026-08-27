@@ -1,0 +1,86 @@
+name: CI/CD - Deploy to Cloud Run Functions
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  REGION: ${{ secrets.GCP_REGION || 'asia-southeast2' }}
+  FUNCTION_NAME: ${{ secrets.GCP_FUNCTION_NAME || 'grammar-analyzer' }}
+  RUNTIME: 'python311'
+  ENTRY_POINT: 'analyze_grammar'
+  SOURCE_DIR: './src'
+
+jobs:
+  # =================================================================
+  # 1. CI JOB: Test & Quality Checks
+  # =================================================================
+  test:
+    name: Run Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Execute Unit Tests
+        run: |
+          python -m unittest discover -s test
+
+  # =================================================================
+  # 2. CD JOB: Deploy to Google Cloud Run Functions (Gen 2)
+  # =================================================================
+  deploy:
+    name: Deploy to Cloud Run Functions
+    needs: test
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Autentikasi ke Google Cloud menggunakan Service Account Key JSON
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy to Cloud Run Functions (2nd Gen)
+        uses: google-github-actions/deploy-cloud-functions@v3
+        with:
+          name: ${{ env.FUNCTION_NAME }}
+          runtime: ${{ env.RUNTIME }}
+          region: ${{ env.REGION }}
+          entry_point: ${{ env.ENTRY_POINT }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          gen2: true
+          memory_mb: '1024MB'
+          timeout: '60s'
+          min_instances: 0
+          max_instances: 10
+          ingress_settings: 'ALLOW_ALL'
+          env_vars: 'SPACY_MODEL=en_core_web_sm,USE_BENEPAR=false'
+
+      - name: Verify Function URL
+        run: |
+          echo "Deployment selesai!"
+          gcloud functions describe ${{ env.FUNCTION_NAME }} --gen2 --region=${{ env.REGION }} --format="value(url)"
