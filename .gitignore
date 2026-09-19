@@ -47,3 +47,11 @@ htmlcov/
 *.swo
 .DS_Store
 Thumbs.db
+
+# Large Model Weights & ONNX Binaries (Hosted on Hugging Face Hub)
+*.onnx
+*.bin
+*.pt
+*.safetensors
+src/assets/**/*.onnx
+assets/**/*.onnx

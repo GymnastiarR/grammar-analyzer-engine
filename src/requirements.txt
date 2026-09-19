@@ -1,8 +1,14 @@
-# Google Cloud Run Functions Runtime Dependencies
+# Google Cloud Run Functions Runtime & Web Framework
 functions-framework>=3.8.0
 flask>=3.0.0
+
+# NLP Utilities & Fallback Lemmatizer/Tokenizer
 spacy>=3.8.0,<3.9.0
 nltk>=3.9.0
-
-# spaCy Pretrained Model (Direct Wheel for Cloud Build)
 https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+
+# Zero-PyTorch Inference Engine (ModernBERT-base Biaffine Dependency + Native Constituency ONNX)
+onnxruntime>=1.17.0
+tokenizers>=0.19.0
+numpy>=1.24.0
+huggingface-hub>=0.20.0

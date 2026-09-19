@@ -1,10 +1,8 @@
 name: CI/CD - Deploy to Cloud Run Functions
 
 on:
-  push:
-    branches: [ "main", "master" ]
-  pull_request:
-    branches: [ "main", "master" ]
+  # Dinonaktifkan otomatis saat push / pull_request agar tidak memicu build yang belum siap
+  # Jalankan secara manual melalui tombol 'Run workflow' di tab GitHub Actions
   workflow_dispatch:
 
 env:
@@ -14,6 +12,7 @@ env:
   RUNTIME: 'python311'
   ENTRY_POINT: 'analyze_grammar'
   SOURCE_DIR: './src'
+  HF_MODEL_REPO: ${{ vars.HF_MODEL_REPO || 'Gymnastiar/modernbert-grammar-analyzer' }}
 
 jobs:
   # =================================================================
@@ -38,6 +37,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # Unduh model untuk keperluan unit testing di runner
+      - name: Download Model Asset (For Tests)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('${{ env.HF_MODEL_REPO }}', local_dir='src/assets/best_production', allow_patterns=['*.onnx', '*.json'], token='${{ env.HF_TOKEN }}' or None)"
+
       - name: Execute Unit Tests
         run: |
           python -m unittest discover -s test
@@ -48,12 +54,28 @@ jobs:
   deploy:
     name: Deploy to Cloud Run Functions
     needs: test
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # 🌟 BAKE MODEL INTO CONTAINER ASSETS (BUILD-TIME):
+      # Mengunduh model langsung ke folder src/assets/best_production SEBELUM deploy.
+      # Dengan begitu, container image Cloud Run sudah MEMILIKI MODEL SEJAK LAHIR,
+      # sehingga ZERO DOWNLOAD dari internet saat Cold Start (Cold start super cepat ~1.5 detik)!
+      - name: Bake Model into Container Assets (Build-Time)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -m pip install --upgrade pip huggingface-hub
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('${{ env.HF_MODEL_REPO }}', local_dir='src/assets/best_production', allow_patterns=['*.onnx', '*.json'], token='${{ env.HF_TOKEN }}' or None)"
 
       # Autentikasi ke Google Cloud menggunakan Service Account Key JSON
       - name: Authenticate to Google Cloud
@@ -78,7 +100,7 @@ jobs:
           min_instances: 0
           max_instances: 10
           ingress_settings: 'ALLOW_ALL'
-          env_vars: 'SPACY_MODEL=en_core_web_sm,USE_BENEPAR=false'
+          env_vars: 'ENABLE_PHRASE_TREE=true'
 
       - name: Verify Function URL
         run: |

@@ -14,7 +14,10 @@ CURRENT_DIR = Path(__file__).resolve().parent
 if str(CURRENT_DIR) not in sys.path:
     sys.path.insert(0, str(CURRENT_DIR))
 
-from core import HierarchicalGrammarAnalyzer
+try:
+    from core import HierarchicalGrammarAnalyzer, DEFAULT_MODEL_DIR
+except ImportError:
+    from src.core import HierarchicalGrammarAnalyzer, DEFAULT_MODEL_DIR
 
 # Setup logging
 logging.basicConfig(
@@ -24,29 +27,32 @@ logging.basicConfig(
 logger = logging.getLogger("grammar-analyzer-backend")
 
 # =====================================================================
-# GLOBAL SINGLETON INSTANCE (Model Caching untuk Cloud Functions/Run)
+# GLOBAL CACHE INSTANCE (Model Caching untuk Cloud Functions/Run)
 # =====================================================================
-DEFAULT_SPACY_MODEL = os.getenv("SPACY_MODEL", "en_core_web_sm")
-USE_BENEPAR = os.getenv("USE_BENEPAR", "false").lower() in ("true", "1", "yes")
+ENABLE_PHRASE_TREE = os.getenv("ENABLE_PHRASE_TREE", os.getenv("USE_BENEPAR", "true")).lower() in ("true", "1", "yes")
+USE_BENEPAR = ENABLE_PHRASE_TREE  # Alias backward compatibility
 
-_analyzer_instance: Optional[HierarchicalGrammarAnalyzer] = None
+_analyzers_cache: Dict[bool, HierarchicalGrammarAnalyzer] = {}
 
 
-def get_analyzer(
-    spacy_model: str = DEFAULT_SPACY_MODEL,
-    use_benepar: bool = USE_BENEPAR,
-) -> HierarchicalGrammarAnalyzer:
-    """Mengambil atau menginisialisasi singleton analyzer."""
-    global _analyzer_instance
-    if _analyzer_instance is None:
+def get_analyzer(enable_phrase_tree: bool = ENABLE_PHRASE_TREE, use_benepar: Optional[bool] = None) -> HierarchicalGrammarAnalyzer:
+    """Mengambil atau menginisialisasi cached analyzer singleton."""
+    active_flag = use_benepar if use_benepar is not None else enable_phrase_tree
+    if active_flag not in _analyzers_cache:
         logger.info(
-            f"Memuat HierarchicalGrammarAnalyzer (model: {spacy_model}, benepar: {use_benepar})..."
+            f"Memuat HierarchicalGrammarAnalyzer (model: {DEFAULT_MODEL_DIR}, phrase_tree: {active_flag})..."
         )
-        _analyzer_instance = HierarchicalGrammarAnalyzer(
-            spacy_model=spacy_model, use_benepar=use_benepar
+        analyzer = HierarchicalGrammarAnalyzer(
+            model_dir=DEFAULT_MODEL_DIR,
+            enable_phrase_tree=active_flag,
         )
-        logger.info("HierarchicalGrammarAnalyzer siap melayani request.")
-    return _analyzer_instance
+        _analyzers_cache[active_flag] = analyzer
+        logger.info(
+            f"HierarchicalGrammarAnalyzer siap melayani request. "
+            f"(Transformer: {analyzer.is_transformer}, Backbone: {analyzer.transformer_name})"
+        )
+
+    return _analyzers_cache[active_flag]
 
 
 # Header standar respons JSON untuk komunikasi Backend-to-Backend
@@ -76,7 +82,9 @@ def analyze_grammar(request: Request) -> Tuple[Any, int, Dict[str, str]]:
         health_payload = {
             "status": "healthy",
             "service": "grammar-analyzer",
-            "default_model": DEFAULT_SPACY_MODEL,
+            "model_path": str(DEFAULT_MODEL_DIR),
+            "model_type": "ModernBERT-base Biaffine ONNX",
+            "phrase_tree_enabled": ENABLE_PHRASE_TREE,
             "benepar_enabled": USE_BENEPAR,
         }
         return (json.dumps(health_payload), 200, RESPONSE_HEADERS)
@@ -92,15 +100,17 @@ def analyze_grammar(request: Request) -> Tuple[Any, int, Dict[str, str]]:
 
     # 3. Ekstraksi Payload JSON
     text: Optional[str] = None
-    spacy_model: str = DEFAULT_SPACY_MODEL
-    use_benepar: bool = USE_BENEPAR
+    enable_phrase_tree: bool = ENABLE_PHRASE_TREE
 
     if request.method == "POST":
         request_json = request.get_json(silent=True)
         if request_json is not None and isinstance(request_json, dict):
-            text = request_json.get("text")
-            spacy_model = request_json.get("spacy_model", DEFAULT_SPACY_MODEL)
-            use_benepar = request_json.get("use_benepar", USE_BENEPAR)
+            # Mendukung field 'text' atau 'sentences' dari payload client/extension
+            text = request_json.get("text") or request_json.get("sentences")
+            if "enable_phrase_tree" in request_json:
+                enable_phrase_tree = bool(request_json["enable_phrase_tree"])
+            elif "use_benepar" in request_json:
+                enable_phrase_tree = bool(request_json["use_benepar"])
         else:
             # Fallback raw text body jika dikirim sebagai text/plain
             raw_text = request.get_data(as_text=True)
@@ -108,21 +118,18 @@ def analyze_grammar(request: Request) -> Tuple[Any, int, Dict[str, str]]:
                 text = raw_text
 
     elif request.method == "GET":
-        text = request.args.get("text")
-        spacy_model = request.args.get("spacy_model", DEFAULT_SPACY_MODEL)
-        if "use_benepar" in request.args:
-            use_benepar = request.args.get("use_benepar", "").lower() in (
-                "true",
-                "1",
-                "yes",
-            )
+        text = request.args.get("text") or request.args.get("sentences")
+        if "enable_phrase_tree" in request.args:
+            enable_phrase_tree = request.args.get("enable_phrase_tree", "").lower() in ("true", "1", "yes")
+        elif "use_benepar" in request.args:
+            enable_phrase_tree = request.args.get("use_benepar", "").lower() in ("true", "1", "yes")
 
     # 4. Validasi Input
     if not text or not text.strip():
         error_response = {
             "status": "error",
             "error_code": "BAD_REQUEST",
-            "message": "Field 'text' wajib diisi dalam JSON payload.",
+            "message": "Field 'text' atau 'sentences' wajib diisi dalam JSON payload.",
             "example_request": {
                 "text": "The clever engineer fixes the server in the data center."
             },
@@ -136,9 +143,7 @@ def analyze_grammar(request: Request) -> Tuple[Any, int, Dict[str, str]]:
     # 5. Eksekusi Inferensi Grammar
     try:
         start_time = time.time()
-        analyzer = get_analyzer(
-            spacy_model=spacy_model, use_benepar=use_benepar
-        )
+        analyzer = get_analyzer(enable_phrase_tree=enable_phrase_tree)
 
         analysis_result = analyzer.analyze(text.strip())
         elapsed_ms = round((time.time() - start_time) * 1000, 2)
@@ -148,6 +153,11 @@ def analyze_grammar(request: Request) -> Tuple[Any, int, Dict[str, str]]:
             "meta": {
                 "execution_time_ms": elapsed_ms,
                 "spacy_model": analyzer.spacy_model_name,
+                "is_transformer": analyzer.is_transformer,
+                "transformer_backbone": analyzer.transformer_name,
+                "pipeline_components": analyzer.pipe_names,
+                "has_constituency_head": getattr(analyzer.onnx_engine, "has_constituency_head", False),
+                "phrase_tree_enabled": analyzer.enable_phrase_tree,
                 "benepar_enabled": analyzer.use_benepar,
             },
             "data": analysis_result,

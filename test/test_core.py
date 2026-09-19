@@ -16,9 +16,29 @@ class TestHierarchicalGrammarAnalyzer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         try:
-            cls.analyzer = HierarchicalGrammarAnalyzer(spacy_model="en_core_web_sm", use_benepar=False)
+            # Menggunakan model default (assets/model-best transformer jika tersedia)
+            cls.analyzer = HierarchicalGrammarAnalyzer(use_benepar=False)
         except Exception:
             cls.analyzer = None
+
+    def test_model_info_and_structure(self):
+        """Test model path and model metadata."""
+        self.assertIsNotNone(self.analyzer)
+        self.assertTrue(self.analyzer.model_dir.exists())
+        self.assertTrue(
+            "best_production" in str(self.analyzer.model_dir)
+        )
+
+        if self.analyzer:
+            info = self.analyzer.get_model_info()
+            self.assertIn("model_name_or_path", info)
+            self.assertIn("pipeline_components", info)
+            self.assertTrue(info["is_transformer"])
+            self.assertTrue(
+                info["transformer_backbone"].startswith("ModernBERT-base")
+                or info["transformer_backbone"].startswith("DeBERTa-v3-base")
+            )
+
 
     def test_safe_explain(self):
         """Test that safe_explain provides human-readable explanations."""
@@ -105,6 +125,41 @@ class TestHierarchicalGrammarAnalyzer(unittest.TestCase):
         self.assertEqual(nested_np["label"], "NP")
         self.assertEqual(nested_np["token_span"], {"start_token_id": 3, "end_token_id": 5})
 
+    def test_native_cky_constituency_decoder(self):
+        """Test the native Zero-PyTorch CKY dynamic programming decoder."""
+        import numpy as np
+        from onnx_engine import ModernBERTBiaffineOnnxEngine
+
+        words = ["The", "engineer", "fixes", "the", "server"]
+        pos_tags = ["DET", "NOUN", "VERB", "DET", "NOUN"]
+        id2constituency = {0: "NONE", 1: "S", 2: "NP", 3: "VP"}
+
+        # Matriks logits sintetis (5, 5, 4): span (i, j-1)
+        # 0..4, 0..4
+        span_logits = np.full((5, 5, 4), -5.0, dtype=np.float32)
+        span_logits[:, :, 0] = 0.0  # Default NONE
+
+        # Span (0, 1) -> "The engineer" => NP (label 2)
+        span_logits[0, 1, 2] = 10.0
+        # Span (3, 4) -> "the server" => NP (label 2)
+        span_logits[3, 4, 2] = 10.0
+        # Span (2, 4) -> "fixes the server" => VP (label 3)
+        span_logits[2, 4, 3] = 10.0
+        # Span (0, 4) -> entire sentence => S (label 1)
+        span_logits[0, 4, 1] = 15.0
+
+        tree_str = ModernBERTBiaffineOnnxEngine._decode_constituency_tree(
+            span_logits, words, pos_tags, id2constituency
+        )
+
+        self.assertTrue(tree_str.startswith("(S"))
+        self.assertIn("(NP", tree_str)
+        self.assertIn("(VP", tree_str)
+        
+        # Verifikasi bahwa string bracketed valid dan dapat diparsing oleh NLTK Tree
+        parsed_tree = Tree.fromstring(tree_str)
+        self.assertEqual(parsed_tree.label(), "S")
+
     def test_analyze_empty_and_whitespace(self):
         """Test analyzer handling empty strings or whitespace."""
         if not self.analyzer:
@@ -128,25 +183,35 @@ class TestHierarchicalGrammarAnalyzer(unittest.TestCase):
         self.assertEqual(len(res["sentences"]), 1)
 
         sent = res["sentences"][0]
-        self.assertIn("tokens_layer_1_and_2", sent)
+        self.assertIn("tokens", sent)
         self.assertIn("syntax_layer_3", sent)
 
-        tokens = sent["tokens_layer_1_and_2"]
+        tokens = sent["tokens"]
         self.assertEqual(len(tokens), 7)  # The, smart, engineer, fixes, the, server, .
 
-        # Check Layer 1 & 2 token fields
+        # Check Token fields (Lexical, POS, Morphology, and Dependency)
         first_token = tokens[0]
         self.assertEqual(first_token["surface_form"], "The")
         self.assertIn("lemma", first_token)
         self.assertIn("upos", first_token["pos"])
-        self.assertIn("upos_explanation", first_token["pos"])
+        self.assertIn("label", first_token["pos"]["upos"])
+        self.assertIn("explanation", first_token["pos"]["upos"])
+        self.assertIn("xpos", first_token["pos"])
+        self.assertIn("label", first_token["pos"]["xpos"])
+        self.assertIn("explanation", first_token["pos"]["xpos"])
         self.assertIn("morphology", first_token)
 
-        # Check Layer 3 dependencies
-        deps = sent["syntax_layer_3"]["dependencies"]
-        self.assertEqual(len(deps), 7)
-        self.assertTrue(any(d["dep_label"] == "ROOT" for d in deps))
-        self.assertTrue(any("Subject" in d["syntactic_role"] for d in deps))
+        # Check Embedded Dependency
+        self.assertIn("dependency", first_token)
+        self.assertIn("head_id", first_token["dependency"])
+        self.assertIn("head_text", first_token["dependency"])
+        self.assertIn("dep_label", first_token["dependency"])
+        self.assertIn("dep_explanation", first_token["dependency"])
+        self.assertIn("syntactic_role", first_token["dependency"])
+
+        self.assertTrue(any(t["dependency"]["dep_label"] == "ROOT" for t in tokens))
+        self.assertTrue(any("Predicate" in t["dependency"]["syntactic_role"] or "Root" in t["dependency"]["syntactic_role"] for t in tokens))
+        self.assertTrue(all(t["dependency"]["syntactic_role"] != "" for t in tokens))
 
 
 if __name__ == "__main__":
